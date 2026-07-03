@@ -1,0 +1,333 @@
+import logging
+from telegram import Update, ReplyKeyboardMarkup, ReplyKeyboardRemove, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes, ConversationHandler, CallbackQueryHandler
+import docx
+import os
+import datetime
+from openai import OpenAI
+
+# Configuración de registro de errores
+logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO)
+
+# 📋 CONFIGURACIÓN DE SEGURIDAD E ID
+MI_ID_TELEGRAM = "1184078797"
+
+# 🔑 OPENAI KEY (Opcional para audios - Colócala si deseas activar notas de voz)
+OPENAI_API_KEY = "" 
+openai_client = OpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
+
+# Memoria global para almacenar los datos de forma permanente mientras el bot esté corriendo
+BASE_DATOS_MEMORIA = {
+    "Juan Pérez": [],
+    "María Gómez": [],
+    "Carlos Plaza": [],
+    "Ana Rodríguez": []
+}
+
+# Definición de Estados de conversación de Telegram
+SELECCIONANDO_ACCION, ESPERANDO_NUEVA_NOTA, ESPERANDO_EDICION_INDICE, ESPERANDO_NUEVO_TEXTO_NOTA = range(4)
+TURNO_ACTIVO = range(1)
+
+def es_usuario_autorizado(update: Update) -> bool:
+    if update.message and str(update.message.from_user.id) == MI_ID_TELEGRAM:
+        return True
+    if update.callback_query and str(update.callback_query.from_user.id) == MI_ID_TELEGRAM:
+        return True
+    return False
+
+async def procesar_y_transcribir_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> str:
+    if not openai_client:
+        await update.message.reply_text("⚠️ Soporte de audio no configurado en el código. Escribe el texto manualmente.")
+        return ""
+    avisar_mensaje = await update.message.reply_text("🎧 Transcribiendo audio... Por favor, espera.")
+    try:
+        file_id = update.message.voice.file_id
+        telegram_file = await context.bot.get_file(file_id)
+        nombre_archivo_audio = f"audio_{update.message.message_id}.ogg"
+        await telegram_file.download_to_drive(nombre_archivo_audio)
+        
+        with open(nombre_archivo_audio, "rb") as audio_file:
+            transcription = openai_client.audio.transcriptions.create(model="whisper-1", file=audio_file, language="es")
+        
+        os.remove(nombre_archivo_audio)
+        await context.bot.delete_message(chat_id=update.message.chat_id, message_id=avisar_mensaje.message_id)
+        return transcription.text
+    except Exception as e:
+        logging.error(f"Error en transcripción: {e}")
+        await update.message.reply_text("❌ Error al procesar audio.")
+        if os.path.exists(nombre_archivo_audio): os.remove(nombre_archivo_audio)
+        return ""
+
+# 🏠 MENÚ PRINCIPAL
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not es_usuario_autorizado(update): return
+    teclado_principal = [['📋 Participantes', '🔔 Turno']]
+    reply_markup = ReplyKeyboardMarkup(teclado_principal, resize_keyboard=True)
+    await update.message.reply_text(
+        "👋 *Bienvenido al sistema de gestión.*\nSelecciona una opción abajo:",
+        reply_markup=reply_markup, parse_mode="Markdown"
+    )
+
+# --- MÓDULO 1: GESTIÓN DE PARTICIPANTES (CON MEMORIA Y EDICIÓN INLINE) ---
+async def iniciar_participantes(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not es_usuario_autorizado(update): return ConversationHandler.END
+    botones = [["Juan Pérez"], ["María Gómez"], ["Carlos Plaza"], ["Ana Rodríguez"]]
+    reply_markup = ReplyKeyboardMarkup(botones, one_time_keyboard=True, resize_keyboard=True)
+    await update.message.reply_text("📋 *Selecciona al participante:*", reply_markup=reply_markup, parse_mode="Markdown")
+    return SELECCIONANDO_ACCION
+
+def generar_panel_control(participante):
+    notas = BASE_DATOS_MEMORIA.get(participante, [])
+    texto_notas = ""
+    if not notas:
+        texto_notas = "_No hay notas registradas para este participante aún._"
+    else:
+        for i, nota in enumerate(notas, 1):
+            texto_notas += f"*{i}.* {nota}\n"
+            
+    texto_panel = (
+        f"👤 *Participante:* {participante}\n\n"
+        f"📝 *Historial Actual:*\n{texto_notas}\n"
+        f"👇 ¿Qué deseas hacer con este registro?"
+    )
+    
+    botones_inline = [
+        [InlineKeyboardButton("➕ Añadir Nota", callback_data="add"),
+         InlineKeyboardButton("✏️ Editar/Borrar", callback_data="edit")],
+        [InlineKeyboardButton("📄 Generar Word", callback_data="word"),
+         InlineKeyboardButton("🔙 Menú Principal", callback_data="back")]
+    ]
+    return texto_panel, InlineKeyboardMarkup(botones_inline)
+
+async def manejar_seleccion_participante(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    participante = update.message.text
+    if participante not in BASE_DATOS_MEMORIA:
+        await update.message.reply_text("Por favor selecciona un participante válido usando los botones.")
+        return SELECCIONANDO_ACCION
+        
+    context.user_data['participante_actual'] = participante
+    texto, reply_markup = generar_panel_control(participante)
+    
+    await update.message.reply_text(texto, reply_markup=reply_markup, parse_mode="Markdown")
+    return SELECCIONANDO_ACCION
+
+async def procesar_botones_inline(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    accion = query.data
+    participante = context.user_data.get('participante_actual')
+    
+    if accion == "add":
+        teclado = [['❌ Cancelar Operación']]
+        await query.message.reply_text(
+            f"✍️ Escribe o manda un audio para añadir a *{participante}*:",
+            reply_markup=ReplyKeyboardMarkup(teclado, resize_keyboard=True),
+            parse_mode="Markdown"
+        )
+        return ESPERANDO_NUEVA_NOTA
+        
+    elif accion == "edit":
+        notas = BASE_DATOS_MEMORIA.get(participante, [])
+        if not notas:
+            await query.message.reply_text("⚠️ No hay notas para editar.")
+            return SELECCIONANDO_ACCION
+        teclado = [['❌ Cancelar Operación']]
+        await query.message.reply_text(
+            f"🔢 Escribe el *NÚMERO* de la nota que deseas editar o borrar (ejemplo: 1):",
+            reply_markup=ReplyKeyboardMarkup(teclado, resize_keyboard=True),
+            parse_mode="Markdown"
+        )
+        return ESPERANDO_EDICION_INDICE
+        
+    elif accion == "word":
+        notas = BASE_DATOS_MEMORIA.get(participante, [])
+        if not notas:
+            await query.message.reply_text("❌ No hay datos para crear el Word.")
+            return SELECCIONANDO_ACCION
+            
+        doc = docx.Document()
+        doc.add_heading(f"Informe - {participante}", level=1)
+        doc.add_paragraph(f"Fecha: {datetime.date.today().strftime('%d/%m/%Y')}\n")
+        for n in notas: doc.add_paragraph(f"• {n}")
+        
+        nombre_archivo = f"Informe_{participante.replace(' ', '_')}.docx"
+        doc.save(nombre_archivo)
+        await query.message.reply_text("💾 Generando Word...")
+        with open(nombre_archivo, 'rb') as f: await query.message.reply_document(document=f)
+        os.remove(nombre_archivo)
+        return await regresar_al_menu_inline(query, context)
+        
+    elif accion == "back":
+        return await regresar_al_menu_inline(query, context)
+
+async def recibir_nueva_nota(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    participante = context.user_data.get('participante_actual')
+    if update.message.voice:
+        texto = await procesar_y_transcribir_audio(update, context)
+        if not texto: return ESPERANDO_NUEVA_NOTA
+    else:
+        texto = update.message.text
+
+    if texto == '❌ Cancelar Operación': return await regresar_al_panel_desde_cancelar(update, context)
+
+    BASE_DATOS_MEMORIA[participante].append(texto)
+    texto_panel, reply_markup = generar_panel_control(participante)
+    await update.message.reply_text("✅ Nota añadida con éxito.", reply_markup=ReplyKeyboardRemove())
+    await update.message.reply_text(texto_panel, reply_markup=reply_markup, parse_mode="Markdown")
+    return SELECCIONANDO_ACCION
+
+async def recibir_indice_edicion(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    texto = update.message.text
+    if texto == '❌ Cancelar Operación': return await regresar_al_panel_desde_cancelar(update, context)
+    participante = context.user_data.get('participante_actual')
+    notas = BASE_DATOS_MEMORIA.get(participante, [])
+    
+    try:
+        indice = int(texto) - 1
+        if indice < 0 or indice >= len(notas): raise ValueError
+        context.user_data['indice_nota_editar'] = indice
+        
+        teclado = [['🗑️ Eliminar Nota'], ['❌ Cancelar Operación']]
+        await update.message.reply_text(
+            f"Nota seleccionada:\n_\"{notas[indice]}\"_\n\n👉 Escribe el *NUEVO TEXTO* para reemplazarla, o presiona el botón para borrarla completamente:",
+            reply_markup=ReplyKeyboardMarkup(teclado, resize_keyboard=True),
+            parse_mode="Markdown"
+        )
+        return ESPERANDO_NUEVO_TEXTO_NOTA
+    except ValueError:
+        await update.message.reply_text("❌ Número inválido. Escribe un número de la lista:")
+        return ESPERANDO_EDICION_INDICE
+
+async def recibir_nuevo_texto_nota(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    texto = update.message.text
+    participante = context.user_data.get('participante_actual')
+    indice = context.user_data.get('indice_nota_editar')
+    
+    if texto == '❌ Cancelar Operación': return await regresar_al_panel_desde_cancelar(update, context)
+    
+    if texto == '🗑️ Eliminar Nota':
+        BASE_DATOS_MEMORIA[participante].pop(indice)
+        await update.message.reply_text("🗑️ Nota eliminada correctamente.")
+    else:
+        if update.message.voice:
+            texto = await procesar_y_transcribir_audio(update, context)
+            if not texto: return ESPERANDO_NUEVO_TEXTO_NOTA
+        BASE_DATOS_MEMORIA[participante][indice] = texto
+        await update.message.reply_text("✅ Nota modificada correctamente.")
+
+    texto_panel, reply_markup = generar_panel_control(participante)
+    await update.message.reply_text(texto_panel, reply_markup=reply_markup, parse_mode="Markdown")
+    return SELECCIONANDO_ACCION
+
+
+# --- MÓDULO 2: CONTROL DE TURNOS (REPORTE DIARIO EN PÁRRAFO) ---
+async def verificar_fin_de_semana(context: ContextTypes.DEFAULT_TYPE):
+    teclado = [['Sí', 'No']]
+    reply_markup = ReplyKeyboardMarkup(teclado, one_time_keyboard=True, resize_keyboard=True)
+    await context.bot.send_message(chat_id=context.job.chat_id, text="🔔 ¡Hola! Es fin de semana. ¿Te encuentras de turno hoy?", reply_markup=reply_markup)
+
+async def respuesta_turno(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not es_usuario_autorizado(update): return ConversationHandler.END
+    if update.message.text == 'Sí':
+        context.user_data['reporte_turno'] = []
+        teclado = [['🏁 Finalizar Turno', '❌ Cancelar']]
+        await update.message.reply_text("📋 ¡Entendido! Deja tu reporte por mensajes de texto o notas de voz poco a poco.\n👇 Al terminar presiona el botón:", reply_markup=ReplyKeyboardMarkup(teclado, resize_keyboard=True))
+        return TURNO_ACTIVO
+    else:
+        await update.message.reply_text("👍 ¡Excelente! Disfruta tu descanso.")
+        return await forzar_regreso_menu_normal(update)
+
+async def acumular_turno(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message.voice:
+        texto = await procesar_y_transcribir_audio(update, context)
+        if not texto: return TURNO_ACTIVO
+    else: texto = update.message.text
+    
+    if texto == '❌ Cancelar' or texto.strip().lower() == '/cancelar': return await cancelar_conversacion_normal(update, context)
+    if texto == '🏁 Finalizar Turno' or texto.strip().lower() == '/fin_turno':
+        parrafo_final = " ".join(context.user_data.get('reporte_turno', []))
+        await update.message.reply_text("📝 *Reporte consolidado:*", parse_mode="Markdown")
+        await update.message.reply_text(f"`{parrafo_final}`", parse_mode="Markdown")
+        context.user_data.clear()
+        return await forzar_regreso_menu_normal(update)
+    
+    context.user_data['reporte_turno'].append(texto)
+    return TURNO_ACTIVO
+
+async def forzar_pregunta_turno(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not es_usuario_autorizado(update): return
+    teclado = [['Sí', 'No']]
+    await update.message.reply_text("🔔 ¿Te encuentras de turno hoy?", reply_markup=ReplyKeyboardMarkup(teclado, one_time_keyboard=True, resize_keyboard=True))
+
+
+# --- AUXILIARES NAVEGACIÓN ---
+async def regresar_al_menu_inline(query, context):
+    context.user_data.clear()
+    teclado_principal = [['📋 Participantes', '🔔 Turno']]
+    await query.message.reply_text("🔙 Volviendo al Menú principal:", reply_markup=ReplyKeyboardMarkup(teclado_principal, resize_keyboard=True))
+    return ConversationHandler.END
+
+async def regresar_al_panel_desde_cancelar(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    participante = context.user_data.get('participante_actual')
+    texto_panel, reply_markup = generar_panel_control(participante)
+    await update.message.reply_text("🚫 Operación cancelada. Volviendo al panel.", reply_markup=ReplyKeyboardRemove())
+    await update.message.reply_text(texto_panel, reply_markup=reply_markup, parse_mode="Markdown")
+    return SELECCIONANDO_ACCION
+
+async def cancelar_conversacion_normal(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.clear()
+    return await forzar_regreso_menu_normal(update)
+
+async def forzar_regreso_menu_normal(update: Update):
+    teclado_principal = [['📋 Participantes', '🔔 Turno']]
+    await update.message.reply_text("🔙 Menú listo:", reply_markup=ReplyKeyboardMarkup(teclado_principal, resize_keyboard=True))
+    return ConversationHandler.END
+
+
+# --- CONFIGURACIÓN PRINCIPAL ---
+def main():
+    # 🔑 Tu Token de Telegram corregido y verificado:
+    TOKEN = "8722029695:AAG4VnEBC_ZAhFmGxas5FP7laARv8L40U_8"
+    
+    application = Application.builder().token(TOKEN).build()
+    application.add_handler(CommandHandler('start', start))
+
+    conv_participantes = ConversationHandler(
+        entry_points=[
+            CommandHandler('participantes', iniciar_participantes),
+            MessageHandler(filters.Regex('^📋 Participantes$'), iniciar_participantes)
+        ],
+        states={
+            SELECCIONANDO_ACCION: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND & ~filters.Regex('^❌ Cancelar Operación$'), manejar_seleccion_participante),
+                CallbackQueryHandler(procesar_botones_inline)
+            ],
+            ESPERANDO_NUEVA_NOTA: [MessageHandler(filters.TEXT | filters.VOICE, recibir_nueva_nota)],
+            ESPERANDO_EDICION_INDICE: [MessageHandler(filters.TEXT, recibir_indice_edicion)],
+            ESPERANDO_NUEVO_TEXTO_NOTA: [MessageHandler(filters.TEXT | filters.VOICE, recibir_nuevo_texto_nota)]
+        },
+        fallbacks=[MessageHandler(filters.Regex('^❌ Cancelar Operación$'), cancelar_conversacion_normal)]
+    )
+
+    conv_turnos = ConversationHandler(
+        entry_points=[
+            MessageHandler(filters.Regex('^(Sí|No)$'), respuesta_turno),
+            CommandHandler('probar_turno', forzar_pregunta_turno),
+            MessageHandler(filters.Regex('^🔔 Turno$'), forzar_pregunta_turno)
+        ],
+        states={TURNO_ACTIVO: [MessageHandler(filters.TEXT | filters.VOICE, acumular_turno)]},
+        fallbacks=[CommandHandler('cancelar', cancelar_conversacion_normal)]
+    )
+
+    application.add_handler(conv_participantes)
+    application.add_handler(conv_turnos)
+
+    job_queue = application.job_queue
+    if MI_ID_TELEGRAM != "AQUÍ_VA_TU_ID":
+        job_queue.run_daily(verificar_fin_de_semana, time=datetime.time(hour=8, minute=0, second=0), days=(5, 6), chat_id=int(MI_ID_TELEGRAM))
+
+    print("🤖 Bot iniciado y corriendo con éxito...")
+    application.run_polling()
+
+if __name__ == '__main__':
+    main()
